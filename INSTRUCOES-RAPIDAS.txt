@@ -1,0 +1,58 @@
+╔══════════════════════════════════════════════════════════════╗
+║               MEU SUPER PRO v2.0 - INSTRUÇÕES RÁPIDAS        ║
+╚══════════════════════════════════════════════════════════════╝
+
+⚠️  IMPORTANTE: ANTES DE INICIAR, EXECUTE:
+
+    npm install
+
+    Este comando instala todas as dependências necessárias 
+    (React, Vite, Express, PostgreSQL, etc.)
+
+═══════════════════════════════════════════════════════════════
+
+📋 PASSOS PARA INICIAR:
+
+1️⃣  Extrair o arquivo:
+    tar -xzf meu-super-pro-v2.tar.gz
+    cd meu-super-main
+
+2️⃣  Instalar dependências (OBRIGATÓRIO):
+    npm install
+
+3️⃣  Configurar PostgreSQL (se ainda não configurado):
+    npm run setup-db
+
+4️⃣  Iniciar o servidor:
+    npm run server
+
+5️⃣  Em outro terminal, iniciar o frontend:
+    npm run dev
+
+6️⃣  Abrir no navegador:
+    http://localhost:5173
+
+═══════════════════════════════════════════════════════════════
+
+🚀 COMANDO ÚNICO (Servidor + Frontend):
+    npm start
+
+═══════════════════════════════════════════════════════════════
+
+🔧 CREDENCIAIS PADRÃO:
+    Utilizador: Admin
+    Password:   admin123
+
+═══════════════════════════════════════════════════════════════
+
+❌ ERRO COMUM:
+
+    "Failed to resolve import react/jsx-dev-runtime"
+    
+    → SOLUÇÃO: Execute "npm install" para instalar as 
+       dependências do React.
+
+═══════════════════════════════════════════════════════════════
+
+📞 SUPORTE:
+    Consulte o README.md para mais informações.

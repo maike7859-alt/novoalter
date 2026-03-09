@@ -1,0 +1,1680 @@
+/**
+ * Meu Super Pro - Backend Server
+ * Express + PostgreSQL + WebAuthn + Certificados Digitais
+ */
+
+const express = require('express');
+const cors = require('cors');
+const path = require('path');
+const fs = require('fs');
+const { Pool } = require('pg');
+const bcrypt = require('bcryptjs');
+const { v4: uuidv4 } = require('uuid');
+const forge = require('node-forge');
+
+// WebAuthn
+const {
+  generateRegistrationOptions,
+  verifyRegistrationResponse,
+  generateAuthenticationOptions,
+  verifyAuthenticationResponse,
+} = require('@simplewebauthn/server');
+
+const app = express();
+const PORT = process.env.PORT || 3001;
+
+// Middleware
+app.use(cors());
+app.use(express.json({ limit: '10mb' }));
+app.use(express.static(path.join(__dirname, '../dist')));
+
+// ==================== CONFIGURAÇÃO ====================
+const CONFIG_DIR = path.join(__dirname, '../config');
+const BACKUP_DIR_DEFAULT = path.join(__dirname, '../backups');
+const CERTIFICADOS_DIR = path.join(__dirname, '../certificados');
+
+if (!fs.existsSync(CONFIG_DIR)) fs.mkdirSync(CONFIG_DIR, { recursive: true });
+if (!fs.existsSync(CERTIFICADOS_DIR)) fs.mkdirSync(CERTIFICADOS_DIR, { recursive: true });
+
+// Configuração da app
+const appConfigPath = path.join(CONFIG_DIR, 'app-config.json');
+let appConfig = {
+  backup_pasta: BACKUP_DIR_DEFAULT,
+  primeira_execucao: true,
+};
+
+if (fs.existsSync(appConfigPath)) {
+  try {
+    appConfig = { ...appConfig, ...JSON.parse(fs.readFileSync(appConfigPath, 'utf8')) };
+  } catch (e) {}
+}
+
+function salvarAppConfig() {
+  fs.writeFileSync(appConfigPath, JSON.stringify(appConfig, null, 2));
+}
+
+// Configuração do PostgreSQL
+let dbConfig = {
+  host: 'localhost',
+  port: 5432,
+  database: 'meusuperpro',
+  user: 'postgres',
+  password: 'postgres',
+};
+
+const configPath = path.join(CONFIG_DIR, 'database.json');
+if (fs.existsSync(configPath)) {
+  try {
+    const customConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    dbConfig = { ...dbConfig, ...customConfig };
+    console.log('✅ Configuração do PostgreSQL carregada');
+  } catch (e) {
+    console.warn('⚠️ Erro ao carregar configuração:', e.message);
+  }
+}
+
+let pool = null;
+let dbConnected = false;
+
+function initPool() {
+  if (pool) return pool;
+  
+  pool = new Pool({
+    host: dbConfig.host,
+    port: dbConfig.port,
+    database: dbConfig.database,
+    user: dbConfig.user,
+    password: dbConfig.password,
+    max: 20,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 5000,
+  });
+
+  pool.on('error', (err) => {
+    console.error('❌ Erro no pool PostgreSQL:', err);
+    dbConnected = false;
+  });
+
+  return pool;
+}
+
+async function testConnection() {
+  try {
+    const client = await initPool().connect();
+    const result = await client.query('SELECT NOW()');
+    client.release();
+    dbConnected = true;
+    return true;
+  } catch (err) {
+    dbConnected = false;
+    return false;
+  }
+}
+
+// ==================== BACKUP ====================
+const BACKUP_DIR = appConfig.backup_pasta || BACKUP_DIR_DEFAULT;
+if (!fs.existsSync(BACKUP_DIR)) {
+  fs.mkdirSync(BACKUP_DIR, { recursive: true });
+}
+
+let backupStatus = {
+  ultimoBackup: null,
+  proximoBackup: null,
+  backupPendente: false,
+  pastaBackup: BACKUP_DIR,
+};
+
+const backupStatusPath = path.join(CONFIG_DIR, 'backup-status.json');
+if (fs.existsSync(backupStatusPath)) {
+  try {
+    backupStatus = { ...backupStatus, ...JSON.parse(fs.readFileSync(backupStatusPath, 'utf8')) };
+  } catch (e) {}
+}
+
+function salvarBackupStatus() {
+  fs.writeFileSync(backupStatusPath, JSON.stringify(backupStatus, null, 2));
+}
+
+function verificarBackupNecessario() {
+  if (!backupStatus.ultimoBackup) return true;
+  const ultimo = new Date(backupStatus.ultimoBackup);
+  const agora = new Date();
+  const diffDias = Math.floor((agora.getTime() - ultimo.getTime()) / (1000 * 60 * 60 * 24));
+  return diffDias >= 3;
+}
+
+async function realizarBackupAutomatico() {
+  if (!dbConnected) return { sucesso: false, erro: 'Base de dados não conectada' };
+  
+  const pastaBackup = backupStatus.pastaBackup || BACKUP_DIR;
+  if (!fs.existsSync(pastaBackup)) {
+    fs.mkdirSync(pastaBackup, { recursive: true });
+  }
+  
+  try {
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const nomeFicheiro = `backup-auto-${timestamp}.json`;
+    const caminho = path.join(pastaBackup, nomeFicheiro);
+    
+    const [utilizadores, fornecedores, faturas, notasCredito, funcionarios] = await Promise.all([
+      pool.query('SELECT * FROM utilizadores'),
+      pool.query('SELECT * FROM fornecedores'),
+      pool.query('SELECT * FROM faturas'),
+      pool.query('SELECT * FROM notas_credito'),
+      pool.query('SELECT * FROM funcionarios'),
+    ]);
+    
+    const backup = {
+      versao: '2.0.0',
+      data: new Date().toISOString(),
+      tipo: 'automatico',
+      dados: {
+        utilizadores: utilizadores.rows,
+        fornecedores: fornecedores.rows,
+        faturas: faturas.rows,
+        notasCredito: notasCredito.rows,
+        funcionarios: funcionarios.rows,
+      },
+    };
+    
+    fs.writeFileSync(caminho, JSON.stringify(backup, null, 2));
+    
+    backupStatus.ultimoBackup = new Date().toISOString();
+    backupStatus.proximoBackup = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString();
+    backupStatus.backupPendente = false;
+    salvarBackupStatus();
+    
+    console.log('✅ Backup automático realizado:', nomeFicheiro);
+    return { sucesso: true, ficheiro: nomeFicheiro };
+  } catch (err) {
+    console.error('❌ Erro no backup automático:', err);
+    return { sucesso: false, erro: err.message };
+  }
+}
+
+// Verificar backup a cada hora
+setInterval(async () => {
+  if (verificarBackupNecessario()) {
+    backupStatus.backupPendente = true;
+    salvarBackupStatus();
+  }
+}, 60 * 60 * 1000);
+
+// ==================== WEBAUTHN CONFIG ====================
+const rpName = 'Meu Super Pro';
+const rpID = 'localhost';
+const origin = `http://localhost:${PORT}`;
+
+const webauthnCredentials = new Map();
+const webauthnChallenges = new Map();
+
+// ==================== CERTIFICADOS DIGITAIS ====================
+function gerarCertificadoTeste() {
+  const keys = forge.pki.rsa.generateKeyPair(2048);
+  const cert = forge.pki.createCertificate();
+  
+  cert.publicKey = keys.publicKey;
+  cert.serialNumber = '01';
+  cert.validity.notBefore = new Date();
+  cert.validity.notAfter = new Date();
+  cert.validity.notAfter.setFullYear(cert.validity.notBefore.getFullYear() + 1);
+  
+  const attrs = [
+    { name: 'commonName', value: 'Meu Super Pro' },
+    { name: 'countryName', value: 'PT' },
+    { name: 'stateOrProvinceName', value: 'Lisboa' },
+    { name: 'localityName', value: 'Lisboa' },
+    { name: 'organizationName', value: 'Meu Super Pro Lda' },
+    { name: 'organizationalUnitName', value: 'Gestao de Faturas' },
+  ];
+  
+  cert.setSubject(attrs);
+  cert.setIssuer(attrs);
+  cert.sign(keys.privateKey);
+  
+  const certPem = forge.pki.certificateToPem(cert);
+  const keyPem = forge.pki.privateKeyToPem(keys.privateKey);
+  
+  fs.writeFileSync(path.join(CERTIFICADOS_DIR, 'teste_cert.pem'), certPem);
+  fs.writeFileSync(path.join(CERTIFICADOS_DIR, 'teste_key.pem'), keyPem);
+  
+  return { cert: certPem, key: keyPem };
+}
+
+function assinarFatura(dadosFatura, certificadoPath, chavePath) {
+  try {
+    const certPem = fs.readFileSync(certificadoPath, 'utf8');
+    const keyPem = fs.readFileSync(chavePath, 'utf8');
+    
+    const cert = forge.pki.certificateFromPem(certPem);
+    const privateKey = forge.pki.privateKeyFromPem(keyPem);
+    
+    const dadosString = JSON.stringify(dadosFatura);
+    const md = forge.md.sha256.create();
+    md.update(dadosString, 'utf8');
+    
+    const assinatura = privateKey.sign(md);
+    const assinaturaBase64 = forge.util.encode64(assinatura);
+    
+    return {
+      sucesso: true,
+      assinatura: assinaturaBase64,
+      certificado: certPem,
+      dataAssinatura: new Date().toISOString(),
+      algoritmo: 'SHA256withRSA',
+    };
+  } catch (err) {
+    return { sucesso: false, erro: err.message };
+  }
+}
+
+// ==================== ROTAS API ====================
+
+// Health check
+app.get('/api/health', async (req, res) => {
+  const dbStatus = await testConnection();
+  res.json({
+    status: dbStatus ? 'ok' : 'error',
+    database: dbStatus ? 'connected' : 'disconnected',
+    backup: backupStatus,
+    primeiraExecucao: appConfig.primeira_execucao,
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// ==================== CONFIGURAÇÃO APP ====================
+
+app.get('/api/config/app', (req, res) => {
+  res.json({
+    primeira_execucao: appConfig.primeira_execucao,
+    backup_pasta: backupStatus.pastaBackup,
+  });
+});
+
+app.post('/api/config/primeira-execucao', async (req, res) => {
+  const { host, port, database, user, password, adminNome, adminPassword } = req.body;
+  
+  // Testar conexão
+  const testPool = new Pool({
+    host, port: parseInt(port), database: 'postgres', user, password,
+    connectionTimeoutMillis: 5000,
+  });
+  
+  try {
+    const client = await testPool.connect();
+    
+    // Criar base de dados se não existir
+    const dbCheck = await client.query('SELECT 1 FROM pg_database WHERE datname = $1', [database]);
+    if (dbCheck.rows.length === 0) {
+      await client.query(`CREATE DATABASE "${database}"`);
+    }
+    await client.end();
+    
+    // Guardar configuração
+    dbConfig = { host, port: parseInt(port), database, user, password };
+    fs.writeFileSync(configPath, JSON.stringify(dbConfig, null, 2));
+    
+    // Reiniciar pool
+    if (pool) { await pool.end(); pool = null; }
+    await testConnection();
+    
+    // Criar tabelas
+    await inicializarTabelas();
+    
+    // Criar admin
+    const adminHash = await bcrypt.hash(adminPassword, 10);
+    await pool.query(
+      'INSERT INTO utilizadores (id, nome, is_admin, password_hash) VALUES ($1, $2, TRUE, $3) ON CONFLICT (id) DO UPDATE SET password_hash = $3',
+      ['00000000-0000-0000-0000-000000000000', adminNome, adminHash]
+    );
+    
+    // Marcar primeira execução como concluída
+    appConfig.primeira_execucao = false;
+    salvarAppConfig();
+    
+    res.json({ sucesso: true, mensagem: 'Configuração inicial concluída' });
+  } catch (err) {
+    await testPool.end();
+    res.status(400).json({ erro: err.message });
+  }
+});
+
+async function inicializarTabelas() {
+  await pool.query('CREATE EXTENSION IF NOT EXISTS "uuid-ossp"');
+  
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS utilizadores (
+      id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+      nome VARCHAR(100) NOT NULL,
+      email VARCHAR(100) UNIQUE,
+      password_hash VARCHAR(255),
+      is_admin BOOLEAN DEFAULT FALSE,
+      webauthn_enabled BOOLEAN DEFAULT FALSE,
+      webauthn_credential_id BYTEA,
+      webauthn_public_key BYTEA,
+      created_at TIMESTAMP DEFAULT NOW(),
+      updated_at TIMESTAMP DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS fornecedores (
+      id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+      nome VARCHAR(200) NOT NULL,
+      nif VARCHAR(20),
+      morada TEXT,
+      telefone VARCHAR(20),
+      email VARCHAR(100),
+      nib_iban VARCHAR(50),
+      created_at TIMESTAMP DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS faturas (
+      id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+      numero_fatura VARCHAR(50) NOT NULL,
+      fornecedor_id UUID REFERENCES fornecedores(id) ON DELETE CASCADE,
+      valor DECIMAL(12,2) NOT NULL,
+      data_emissao DATE DEFAULT CURRENT_DATE,
+      data_vencimento DATE,
+      pago BOOLEAN DEFAULT FALSE,
+      forma_pagamento VARCHAR(50),
+      data_pagamento DATE,
+      funcionario_id UUID REFERENCES utilizadores(id),
+      assinatura_digital TEXT,
+      certificado_assinatura TEXT,
+      created_at TIMESTAMP DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS notas_credito (
+      id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+      numero_nota VARCHAR(50) NOT NULL,
+      fornecedor_id UUID REFERENCES fornecedores(id) ON DELETE CASCADE,
+      fatura_id UUID REFERENCES faturas(id) ON DELETE SET NULL,
+      valor DECIMAL(12,2) NOT NULL,
+      valor_utilizado DECIMAL(12,2) DEFAULT 0,
+      data DATE DEFAULT CURRENT_DATE,
+      utilizada BOOLEAN DEFAULT FALSE,
+      created_at TIMESTAMP DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS notas_credito_utilizacao (
+      id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+      nota_credito_id UUID REFERENCES notas_credito(id) ON DELETE CASCADE,
+      fatura_id UUID REFERENCES faturas(id) ON DELETE CASCADE,
+      valor_utilizado DECIMAL(12,2) NOT NULL,
+      data_utilizacao TIMESTAMP DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS funcionarios (
+      id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+      nome VARCHAR(200) NOT NULL,
+      email VARCHAR(100),
+      telefone VARCHAR(20),
+      cargo VARCHAR(100),
+      ativo BOOLEAN DEFAULT TRUE,
+      created_at TIMESTAMP DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS auditoria (
+      id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+      utilizador_id UUID REFERENCES utilizadores(id),
+      acao VARCHAR(100) NOT NULL,
+      detalhes JSONB,
+      ip_address INET,
+      user_agent TEXT,
+      created_at TIMESTAMP DEFAULT NOW()
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_faturas_fornecedor ON faturas(fornecedor_id);
+    CREATE INDEX IF NOT EXISTS idx_faturas_numero ON faturas(numero_fatura);
+    CREATE INDEX IF NOT EXISTS idx_faturas_data ON faturas(data_emissao);
+    CREATE INDEX IF NOT EXISTS idx_notas_credito_fornecedor ON notas_credito(fornecedor_id);
+    CREATE INDEX IF NOT EXISTS idx_notas_credito_numero ON notas_credito(numero_nota);
+    CREATE INDEX IF NOT EXISTS idx_auditoria_utilizador ON auditoria(utilizador_id);
+    CREATE INDEX IF NOT EXISTS idx_auditoria_data ON auditoria(created_at);
+  `);
+}
+
+app.post('/api/db/init', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  try {
+    await inicializarTabelas();
+    res.json({ sucesso: true, mensagem: 'Tabelas inicializadas' });
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+// ==================== BACKUP ENDPOINTS ====================
+
+app.get('/api/backup/status', (req, res) => {
+  res.json({
+    ...backupStatus,
+    necessario: verificarBackupNecessario(),
+  });
+});
+
+app.post('/api/backup/pasta', (req, res) => {
+  const { pasta } = req.body;
+  if (!pasta) return res.status(400).json({ erro: 'Pasta é obrigatória' });
+  
+  try {
+    if (!fs.existsSync(pasta)) {
+      fs.mkdirSync(pasta, { recursive: true });
+    }
+    
+    backupStatus.pastaBackup = pasta;
+    appConfig.backup_pasta = pasta;
+    salvarBackupStatus();
+    salvarAppConfig();
+    
+    res.json({ sucesso: true, pasta });
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.post('/api/backup/realizar', async (req, res) => {
+  const resultado = await realizarBackupAutomatico();
+  res.json(resultado);
+});
+
+app.get('/api/backup/listar', (req, res) => {
+  try {
+    const pasta = backupStatus.pastaBackup || BACKUP_DIR;
+    if (!fs.existsSync(pasta)) return res.json([]);
+    
+    const ficheiros = fs.readdirSync(pasta)
+      .filter(f => f.endsWith('.json'))
+      .map(f => {
+        const stats = fs.statSync(path.join(pasta, f));
+        return {
+          nome: f,
+          data: stats.mtime,
+          tamanho: stats.size,
+        };
+      })
+      .sort((a, b) => new Date(b.data).getTime() - new Date(a.data).getTime());
+    
+    res.json(ficheiros);
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.get('/api/backup/export', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  try {
+    const [utilizadores, fornecedores, faturas, notasCredito, funcionarios] = await Promise.all([
+      pool.query('SELECT * FROM utilizadores'),
+      pool.query('SELECT * FROM fornecedores'),
+      pool.query('SELECT * FROM faturas'),
+      pool.query('SELECT * FROM notas_credito'),
+      pool.query('SELECT * FROM funcionarios'),
+    ]);
+    
+    const backup = {
+      versao: '2.0.0',
+      data: new Date().toISOString(),
+      tipo: 'manual',
+      dados: {
+        utilizadores: utilizadores.rows,
+        fornecedores: fornecedores.rows,
+        faturas: faturas.rows,
+        notasCredito: notasCredito.rows,
+        funcionarios: funcionarios.rows,
+      },
+    };
+    
+    res.json(backup);
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.post('/api/backup/import', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  const { dados } = req.body;
+  
+  try {
+    await pool.query('BEGIN');
+    
+    await pool.query('DELETE FROM notas_credito_utilizacao');
+    await pool.query('DELETE FROM notas_credito');
+    await pool.query('DELETE FROM faturas');
+    await pool.query('DELETE FROM fornecedores');
+    await pool.query('DELETE FROM funcionarios');
+    await pool.query('DELETE FROM utilizadores WHERE id != $1', ['00000000-0000-0000-0000-000000000000']);
+    
+    for (const u of dados.utilizadores) {
+      if (u.id !== '00000000-0000-0000-0000-000000000000') {
+        await pool.query(
+          'INSERT INTO utilizadores (id, nome, email, password_hash, is_admin, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
+          [u.id, u.nome, u.email, u.password_hash, u.is_admin, u.created_at]
+        );
+      }
+    }
+    
+    for (const f of dados.fornecedores) {
+      await pool.query(
+        'INSERT INTO fornecedores (id, nome, nif, morada, telefone, email, nib_iban, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+        [f.id, f.nome, f.nif, f.morada, f.telefone, f.email, f.nib_iban, f.created_at]
+      );
+    }
+    
+    for (const f of dados.faturas) {
+      await pool.query(
+        'INSERT INTO faturas (id, numero_fatura, fornecedor_id, valor, data_emissao, data_vencimento, pago, forma_pagamento, data_pagamento, funcionario_id, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)',
+        [f.id, f.numero_fatura, f.fornecedor_id, f.valor, f.data_emissao, f.data_vencimento, f.pago, f.forma_pagamento, f.data_pagamento, f.funcionario_id, f.created_at]
+      );
+    }
+    
+    for (const nc of dados.notasCredito) {
+      await pool.query(
+        'INSERT INTO notas_credito (id, numero_nota, fornecedor_id, fatura_id, valor, valor_utilizado, data, utilizada, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
+        [nc.id, nc.numero_nota, nc.fornecedor_id, nc.fatura_id, nc.valor, nc.valor_utilizado || 0, nc.data, nc.utilizada, nc.created_at]
+      );
+    }
+    
+    if (dados.funcionarios) {
+      for (const f of dados.funcionarios) {
+        await pool.query(
+          'INSERT INTO funcionarios (id, nome, email, telefone, cargo, ativo, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+          [f.id, f.nome, f.email, f.telefone, f.cargo, f.ativo !== false, f.created_at]
+        );
+      }
+    }
+    
+    await pool.query('COMMIT');
+    
+    res.json({ sucesso: true, mensagem: 'Backup restaurado com sucesso' });
+  } catch (err) {
+    await pool.query('ROLLBACK');
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+// Importar backup HTML (de outro programa)
+app.post('server_import_html_fix.js', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  const { htmlContent } = req.body;
+  
+  try {
+    // Extrair dados do HTML - procurar por JSON embutido ou dados em tabelas
+    const dadosExtraidos = {
+      funcionarios: [],
+      fornecedores: [],
+      faturas: [],
+      notasCredito: [],
+    };
+    
+    // Tentar encontrar JSON embutido no HTML
+    const jsonMatch = htmlContent.match(/<script id="dados-backup" type="application\/json">(.*?)<\/script>/s);
+    if (jsonMatch) {
+      const dados = JSON.parse(jsonMatch[1]);
+      dadosExtraidos.funcionarios = dados.funcionarios || [];
+      dadosExtraidos.fornecedores = dados.fornecedores || [];
+      dadosExtraidos.faturas = dados.faturas || [];
+      dadosExtraidos.notasCredito = dados.notasCredito || [];
+    }
+    
+    // Procurar por tabelas de dados
+    const tabelaFuncionarios = htmlContent.match(/<table[^>]*class="[^"]*funcionarios[^"]*"[^>]*>([\s\S]*?)<\/table>/i);
+    if (tabelaFuncionarios && dadosExtraidos.funcionarios.length === 0) {
+      // Extrair dados da tabela HTML
+      const linhas = tabelaFuncionarios[1].match(/<tr[^>]*>([\s\S]*?)<\/tr>/gi) || [];
+      for (let i = 1; i < linhas.length; i++) {
+        const colunas = linhas[i].match(/<td[^>]*>([\s\S]*?)<\/td>/gi) || [];
+        if (colunas.length >= 2) {
+          dadosExtraidos.funcionarios.push({
+            id: uuidv4(),
+            nome: colunas[0].replace(/<[^>]+>/g, '').trim(),
+            email: colunas[1] ? colunas[1].replace(/<[^>]+>/g, '').trim() : '',
+            telefone: colunas[2] ? colunas[2].replace(/<[^>]+>/g, '').trim() : '',
+            cargo: colunas[3] ? colunas[3].replace(/<[^>]+>/g, '').trim() : '',
+            ativo: true,
+          });
+        }
+      }
+    }
+    
+    res.json({ 
+      sucesso: true, 
+      mensagem: 'Dados extraídos do HTML',
+      dados: dadosExtraidos,
+    });
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.post('/api/backup/import-html-confirmar', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  const { dados } = req.body;
+  
+  try {
+    await pool.query('BEGIN');
+    
+    // Importar apenas funcionários (visível apenas para admin)
+    if (dados.funcionarios && dados.funcionarios.length > 0) {
+      for (const f of dados.funcionarios) {
+        await pool.query(
+          `INSERT INTO funcionarios (id, nome, email, telefone, cargo, ativo) 
+           VALUES ($1, $2, $3, $4, $5, $6)
+           ON CONFLICT (id) DO UPDATE SET 
+           nome = EXCLUDED.nome, email = EXCLUDED.email, telefone = EXCLUDED.telefone, cargo = EXCLUDED.cargo`,
+          [f.id || uuidv4(), f.nome, f.email, f.telefone, f.cargo, f.ativo !== false]
+        );
+      }
+    }
+    
+    await pool.query('COMMIT');
+    
+    res.json({ 
+      sucesso: true, 
+      mensagem: `Importados ${dados.funcionarios?.length || 0} funcionários do HTML`,
+    });
+  } catch (err) {
+    await pool.query('ROLLBACK');
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+// ==================== WEBAUTHN ENDPOINTS ====================
+
+app.post('/api/webauthn/register/begin', async (req, res) => {
+  const { userId, userName } = req.body;
+  
+  const options = await generateRegistrationOptions({
+    rpName,
+    rpID,
+    userID: Buffer.from(userId),
+    userName,
+    attestationType: 'none',
+    authenticatorSelection: {
+      residentKey: 'preferred',
+      userVerification: 'preferred',
+      authenticatorAttachment: 'platform',
+    },
+  });
+  
+  webauthnChallenges.set(userId, options.challenge);
+  res.json(options);
+});
+
+app.post('/api/webauthn/register/finish', async (req, res) => {
+  const { userId, response } = req.body;
+  
+  const expectedChallenge = webauthnChallenges.get(userId);
+  if (!expectedChallenge) {
+    return res.status(400).json({ erro: 'Challenge não encontrado' });
+  }
+  
+  try {
+    const verification = await verifyRegistrationResponse({
+      response,
+      expectedChallenge,
+      expectedOrigin: origin,
+      expectedRPID: rpID,
+    });
+    
+    if (verification.verified) {
+      webauthnCredentials.set(userId, {
+        credentialID: verification.registrationInfo?.credentialID,
+        credentialPublicKey: verification.registrationInfo?.credentialPublicKey,
+        counter: verification.registrationInfo?.counter,
+      });
+      webauthnChallenges.delete(userId);
+      
+      res.json({ sucesso: true, verified: true });
+    } else {
+      res.status(400).json({ erro: 'Verificação falhou' });
+    }
+  } catch (err) {
+    res.status(400).json({ erro: err.message });
+  }
+});
+
+app.post('/api/webauthn/authenticate/begin', async (req, res) => {
+  const { userId } = req.body;
+  
+  const credential = webauthnCredentials.get(userId);
+  const allowCredentials = credential ? [{
+    id: credential.credentialID,
+    type: 'public-key',
+  }] : [];
+  
+  const options = await generateAuthenticationOptions({
+    rpID,
+    allowCredentials,
+    userVerification: 'preferred',
+  });
+  
+  webauthnChallenges.set(userId, options.challenge);
+  res.json(options);
+});
+
+app.post('/api/webauthn/authenticate/finish', async (req, res) => {
+  const { userId, response } = req.body;
+  
+  const expectedChallenge = webauthnChallenges.get(userId);
+  if (!expectedChallenge) {
+    return res.status(400).json({ erro: 'Challenge não encontrado' });
+  }
+  
+  const credential = webauthnCredentials.get(userId);
+  if (!credential) {
+    return res.status(400).json({ erro: 'Credencial não encontrada' });
+  }
+  
+  try {
+    const verification = await verifyAuthenticationResponse({
+      response,
+      expectedChallenge,
+      expectedOrigin: origin,
+      expectedRPID: rpID,
+      authenticator: credential,
+    });
+    
+    if (verification.verified) {
+      credential.counter = verification.authenticationInfo?.newCounter;
+      webauthnChallenges.delete(userId);
+      res.json({ sucesso: true, verified: true });
+    } else {
+      res.status(400).json({ erro: 'Verificação falhou' });
+    }
+  } catch (err) {
+    res.status(400).json({ erro: err.message });
+  }
+});
+
+app.get('/api/webauthn/has-credential/:userId', (req, res) => {
+  const { userId } = req.params;
+  res.json({ hasCredential: webauthnCredentials.has(userId) });
+});
+
+// ==================== CERTIFICADOS ENDPOINTS ====================
+
+app.get('/api/certificados', (req, res) => {
+  try {
+    const certificados = [];
+    
+    if (fs.existsSync(CERTIFICADOS_DIR)) {
+      const files = fs.readdirSync(CERTIFICADOS_DIR);
+      
+      files.forEach(file => {
+        if (file.endsWith('_cert.pem')) {
+          const nome = file.replace('_cert.pem', '');
+          const certPath = path.join(CERTIFICADOS_DIR, file);
+          
+          try {
+            const certPem = fs.readFileSync(certPath, 'utf8');
+            const cert = forge.pki.certificateFromPem(certPem);
+            
+            certificados.push({
+              nome,
+              subject: cert.subject.getField('CN')?.value || 'Desconhecido',
+              issuer: cert.issuer.getField('CN')?.value || 'Desconhecido',
+              validoDe: cert.validity.notBefore,
+              validoAte: cert.validity.notAfter,
+              arquivo: file,
+            });
+          } catch (e) {}
+        }
+      });
+    }
+    
+    res.json(certificados);
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.post('/api/certificados/assinar', (req, res) => {
+  const { dadosFatura, certificadoNome } = req.body;
+  
+  const certPath = path.join(CERTIFICADOS_DIR, `${certificadoNome}_cert.pem`);
+  const keyPath = path.join(CERTIFICADOS_DIR, `${certificadoNome}_key.pem`);
+  
+  if (!fs.existsSync(certPath) || !fs.existsSync(keyPath)) {
+    return res.status(404).json({ erro: 'Certificado não encontrado' });
+  }
+  
+  const resultado = assinarFatura(dadosFatura, certPath, keyPath);
+  res.json(resultado);
+});
+
+app.post('/api/certificados/gerar-teste', (req, res) => {
+  try {
+    gerarCertificadoTeste();
+    res.json({ sucesso: true, mensagem: 'Certificado de teste gerado' });
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+// ==================== UTILIZADORES ENDPOINTS ====================
+
+app.post('/api/auth/login', async (req, res) => {
+  const { nome, password } = req.body;
+  
+  if (!dbConnected) {
+    return res.status(503).json({ erro: 'Base de dados não conectada' });
+  }
+  
+  try {
+    const result = await pool.query('SELECT * FROM utilizadores WHERE nome = $1', [nome]);
+    
+    if (result.rows.length === 0) {
+      return res.status(401).json({ erro: 'Utilizador não encontrado' });
+    }
+    
+    const user = result.rows[0];
+    
+    if (user.password_hash) {
+      const validPassword = await bcrypt.compare(password, user.password_hash);
+      if (!validPassword) {
+        return res.status(401).json({ erro: 'Password incorreta' });
+      }
+    }
+    
+    await pool.query(
+      'INSERT INTO auditoria (utilizador_id, acao, detalhes) VALUES ($1, $2, $3)',
+      [user.id, 'LOGIN', JSON.stringify({ metodo: 'password' })]
+    );
+    
+    res.json({
+      sucesso: true,
+      utilizador: {
+        id: user.id,
+        nome: user.nome,
+        isAdmin: user.is_admin,
+        webauthnEnabled: user.webauthn_enabled,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.post('/api/auth/verificar-password', async (req, res) => {
+  const { userId, password } = req.body;
+  
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  try {
+    const result = await pool.query('SELECT password_hash FROM utilizadores WHERE id = $1', [userId]);
+    if (result.rows.length === 0) return res.status(404).json({ erro: 'Utilizador não encontrado' });
+    
+    const validPassword = await bcrypt.compare(password, result.rows[0].password_hash);
+    res.json({ valido: validPassword });
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.post('/api/auth/alterar-password', async (req, res) => {
+  const { userId, passwordAtual, novaPassword } = req.body;
+  
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  try {
+    const result = await pool.query('SELECT password_hash FROM utilizadores WHERE id = $1', [userId]);
+    if (result.rows.length === 0) return res.status(404).json({ erro: 'Utilizador não encontrado' });
+    
+    const validPassword = await bcrypt.compare(passwordAtual, result.rows[0].password_hash);
+    if (!validPassword) return res.status(401).json({ erro: 'Password atual incorreta' });
+    
+    const newHash = await bcrypt.hash(novaPassword, 10);
+    await pool.query('UPDATE utilizadores SET password_hash = $1 WHERE id = $2', [newHash, userId]);
+    
+    await pool.query(
+      'INSERT INTO auditoria (utilizador_id, acao, detalhes) VALUES ($1, $2, $3)',
+      [userId, 'ALTERAR_PASSWORD', JSON.stringify({})]
+    );
+    
+    res.json({ sucesso: true, mensagem: 'Password alterada com sucesso' });
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.get('/api/utilizadores', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  try {
+    const result = await pool.query('SELECT id, nome, email, is_admin, webauthn_enabled, created_at FROM utilizadores ORDER BY nome');
+    res.json(result.rows);
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.post('/api/utilizadores', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  const { nome, email, password, isAdmin } = req.body;
+  
+  try {
+    const passwordHash = password ? await bcrypt.hash(password, 10) : null;
+    
+    const result = await pool.query(
+      'INSERT INTO utilizadores (nome, email, password_hash, is_admin) VALUES ($1, $2, $3, $4) RETURNING id, nome, email, is_admin',
+      [nome, email, passwordHash, isAdmin || false]
+    );
+    
+    res.json({ sucesso: true, utilizador: result.rows[0] });
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.delete('/api/utilizadores/:id', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  const { id } = req.params;
+  if (id === '00000000-0000-0000-0000-000000000000') {
+    return res.status(400).json({ erro: 'Não pode apagar o utilizador Admin principal' });
+  }
+  
+  try {
+    await pool.query('DELETE FROM utilizadores WHERE id = $1', [id]);
+    res.json({ sucesso: true });
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+// ==================== FUNCIONÁRIOS ENDPOINTS ====================
+
+app.get('/api/funcionarios', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  try {
+    const result = await pool.query('SELECT * FROM funcionarios ORDER BY nome');
+    res.json(result.rows);
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.post('/api/funcionarios', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  const { nome, email, telefone, cargo } = req.body;
+  
+  try {
+    const result = await pool.query(
+      'INSERT INTO funcionarios (nome, email, telefone, cargo, ativo) VALUES ($1, $2, $3, $4, TRUE) RETURNING *',
+      [nome, email, telefone, cargo]
+    );
+    
+    res.json({ sucesso: true, funcionario: result.rows[0] });
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.put('/api/funcionarios/:id', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  const { id } = req.params;
+  const { nome, email, telefone, cargo, ativo } = req.body;
+  
+  try {
+    const result = await pool.query(
+      'UPDATE funcionarios SET nome = $1, email = $2, telefone = $3, cargo = $4, ativo = $5 WHERE id = $6 RETURNING *',
+      [nome, email, telefone, cargo, ativo, id]
+    );
+    
+    res.json({ sucesso: true, funcionario: result.rows[0] });
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.delete('/api/funcionarios/:id', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  const { id } = req.params;
+  
+  try {
+    await pool.query('DELETE FROM funcionarios WHERE id = $1', [id]);
+    res.json({ sucesso: true });
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+// ==================== FORNECEDORES ENDPOINTS ====================
+
+app.get('/api/fornecedores', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  try {
+    const result = await pool.query('SELECT * FROM fornecedores ORDER BY nome');
+    res.json(result.rows);
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.get('/api/fornecedores/:id', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  const { id } = req.params;
+  
+  try {
+    const result = await pool.query('SELECT * FROM fornecedores WHERE id = $1', [id]);
+    if (result.rows.length === 0) return res.status(404).json({ erro: 'Fornecedor não encontrado' });
+    res.json(result.rows[0]);
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.post('/api/fornecedores', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  const { nome, nif, morada, telefone, email, nib_iban } = req.body;
+  
+  try {
+    const result = await pool.query(
+      'INSERT INTO fornecedores (nome, nif, morada, telefone, email, nib_iban) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *',
+      [nome, nif, morada, telefone, email, nib_iban]
+    );
+    
+    res.json({ sucesso: true, fornecedor: result.rows[0] });
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.put('/api/fornecedores/:id', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  const { id } = req.params;
+  const { nome, nif, morada, telefone, email, nib_iban } = req.body;
+  
+  try {
+    const result = await pool.query(
+      'UPDATE fornecedores SET nome = $1, nif = $2, morada = $3, telefone = $4, email = $5, nib_iban = $6 WHERE id = $7 RETURNING *',
+      [nome, nif, morada, telefone, email, nib_iban, id]
+    );
+    
+    res.json({ sucesso: true, fornecedor: result.rows[0] });
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.delete('/api/fornecedores/:id', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+
+  const { id } = req.params;
+
+  try {
+    await pool.query('DELETE FROM fornecedores WHERE id = $1', [id]);
+    res.json({ sucesso: true });
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+// ==================== FATURAS ENDPOINTS ====================
+
+app.get('/api/faturas/verificar/:fornecedorId/:numero', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  const { fornecedorId, numero } = req.params;
+  
+  try {
+    const result = await pool.query(
+      'SELECT id FROM faturas WHERE fornecedor_id = $1 AND LOWER(numero_fatura) = LOWER($2)',
+      [fornecedorId, numero]
+    );
+    
+    res.json({ existe: result.rows.length > 0 });
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.get('/api/faturas', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  const { fornecedorId, mes, ano, estado } = req.query;
+  
+  let query = `
+    SELECT f.*, fn.nome as fornecedor_nome 
+    FROM faturas f 
+    JOIN fornecedores fn ON f.fornecedor_id = fn.id
+    WHERE 1=1
+  `;
+  const params = [];
+  let paramCount = 0;
+  
+  if (fornecedorId) {
+    paramCount++;
+    query += ` AND f.fornecedor_id = $${paramCount}`;
+    params.push(fornecedorId);
+  }
+  
+  if (mes !== undefined && ano) {
+    paramCount++;
+    query += ` AND EXTRACT(MONTH FROM f.data_emissao) = $${paramCount}`;
+    params.push(parseInt(mes) + 1);
+    
+    paramCount++;
+    query += ` AND EXTRACT(YEAR FROM f.data_emissao) = $${paramCount}`;
+    params.push(parseInt(ano));
+  }
+  
+  if (estado === 'pagas') {
+    query += ` AND f.pago = TRUE`;
+  } else if (estado === 'pendentes') {
+    query += ` AND f.pago = FALSE`;
+  }
+  
+  query += ` ORDER BY f.data_emissao DESC`;
+  
+  try {
+    const result = await pool.query(query, params);
+    res.json(result.rows);
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.post('/api/faturas', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  const {
+    numeroFatura,
+    fornecedorId,
+    valor,
+    dataEmissao,
+    dataVencimento,
+    pago,
+    formaPagamento,
+    funcionarioId,
+  } = req.body;
+  
+  try {
+    const existe = await pool.query(
+      'SELECT id FROM faturas WHERE fornecedor_id = $1 AND LOWER(numero_fatura) = LOWER($2)',
+      [fornecedorId, numeroFatura]
+    );
+    
+    if (existe.rows.length > 0) {
+      return res.status(400).json({ 
+        erro: 'FATURA_DUPLICADA',
+        mensagem: `Já existe uma fatura com o número "${numeroFatura}" para este fornecedor.` 
+      });
+    }
+    
+    const result = await pool.query(
+      `INSERT INTO faturas 
+       (numero_fatura, fornecedor_id, valor, data_emissao, data_vencimento, pago, forma_pagamento, data_pagamento, funcionario_id) 
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) 
+       RETURNING *`,
+      [
+        numeroFatura,
+        fornecedorId,
+        valor,
+        dataEmissao || new Date(),
+        dataVencimento,
+        pago || false,
+        formaPagamento,
+        pago ? new Date() : null,
+        funcionarioId,
+      ]
+    );
+    
+    res.json({ sucesso: true, fatura: result.rows[0] });
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.get('/api/faturas/notas-credito-disponiveis/:fornecedorId', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  const { fornecedorId } = req.params;
+  
+  try {
+    const result = await pool.query(
+      `SELECT * FROM notas_credito 
+       WHERE fornecedor_id = $1 AND utilizada = FALSE 
+       ORDER BY data DESC`,
+      [fornecedorId]
+    );
+    
+    res.json(result.rows);
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.put('/api/faturas/:id/pagar', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  const { id } = req.params;
+  const { formaPagamento, notasCreditoIds, valoresNotas } = req.body;
+  
+  try {
+    await pool.query('BEGIN');
+    
+    const faturaResult = await pool.query('SELECT valor, fornecedor_id FROM faturas WHERE id = $1', [id]);
+    if (faturaResult.rows.length === 0) {
+      await pool.query('ROLLBACK');
+      return res.status(404).json({ erro: 'Fatura não encontrada' });
+    }
+    
+    const valorFatura = parseFloat(faturaResult.rows[0].valor);
+    const fornecedorId = faturaResult.rows[0].fornecedor_id;
+    
+    // Marcar fatura como paga
+    const result = await pool.query(
+      'UPDATE faturas SET pago = TRUE, forma_pagamento = $1, data_pagamento = CURRENT_DATE WHERE id = $2 RETURNING *',
+      [formaPagamento, id]
+    );
+    
+    let totalNotasUtilizadas = 0;
+    
+    // Processar notas de crédito
+    if (notasCreditoIds && notasCreditoIds.length > 0) {
+      for (let i = 0; i < notasCreditoIds.length; i++) {
+        const notaId = notasCreditoIds[i];
+        const valorNota = valoresNotas && valoresNotas[i] ? parseFloat(valoresNotas[i]) : null;
+        
+        const notaResult = await pool.query('SELECT valor, valor_utilizado FROM notas_credito WHERE id = $1', [notaId]);
+        if (notaResult.rows.length > 0) {
+          const nota = notaResult.rows[0];
+          const valorDisponivel = parseFloat(nota.valor) - parseFloat(nota.valor_utilizado || 0);
+          
+          // Se valor específico foi passado, usar esse, senão usar o disponível
+          const valorAUsar = valorNota || valorDisponivel;
+          const novoValorUtilizado = parseFloat(nota.valor_utilizado || 0) + valorAUsar;
+          
+          // Registrar utilização
+          await pool.query(
+            'INSERT INTO notas_credito_utilizacao (nota_credito_id, fatura_id, valor_utilizado) VALUES ($1, $2, $3)',
+            [notaId, id, valorAUsar]
+          );
+          
+          totalNotasUtilizadas += valorAUsar;
+          
+          // Se ainda há valor restante, criar nova nota
+          if (novoValorUtilizado < parseFloat(nota.valor)) {
+            const valorRestante = parseFloat(nota.valor) - novoValorUtilizado;
+            const numeroNotaOriginal = nota.numero_nota;
+            
+            // Gerar novo número para a nota restante
+            const novoNumero = `${numeroNotaOriginal}-RESTANTE`;
+            
+            await pool.query(
+              'INSERT INTO notas_credito (numero_nota, fornecedor_id, valor, data, utilizada) VALUES ($1, $2, $3, CURRENT_DATE, FALSE)',
+              [novoNumero, fornecedorId, valorRestante]
+            );
+          }
+          
+          // Marcar nota original como totalmente utilizada
+          await pool.query(
+            'UPDATE notas_credito SET utilizada = TRUE, fatura_id = $1, valor_utilizado = $2 WHERE id = $3',
+            [id, parseFloat(nota.valor), notaId]
+          );
+        }
+      }
+    }
+    
+    await pool.query('COMMIT');
+    
+    res.json({ 
+      sucesso: true, 
+      fatura: result.rows[0],
+      totalNotasUtilizadas,
+    });
+  } catch (err) {
+    await pool.query('ROLLBACK');
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.delete('/api/faturas/:id', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  const { id } = req.params;
+  
+  try {
+    const fatura = await pool.query('SELECT numero_fatura FROM faturas WHERE id = $1', [id]);
+    
+    if (fatura.rows.length === 0) {
+      return res.status(404).json({ erro: 'Fatura não encontrada' });
+    }
+    
+    // Libertar notas de crédito associadas
+    await pool.query(
+      'UPDATE notas_credito SET utilizada = FALSE, fatura_id = NULL WHERE fatura_id = $1',
+      [id]
+    );
+    
+    await pool.query('DELETE FROM faturas WHERE id = $1', [id]);
+    
+    res.json({ 
+      sucesso: true, 
+      mensagem: `Fatura ${fatura.rows[0].numero_fatura} apagada com sucesso` 
+    });
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+// ==================== NOTAS DE CRÉDITO ENDPOINTS ====================
+
+app.get('/api/notas-credito/verificar/:fornecedorId/:numero', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  const { fornecedorId, numero } = req.params;
+  
+  try {
+    const result = await pool.query(
+      'SELECT id FROM notas_credito WHERE fornecedor_id = $1 AND LOWER(numero_nota) = LOWER($2)',
+      [fornecedorId, numero]
+    );
+    
+    res.json({ existe: result.rows.length > 0 });
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.get('/api/notas-credito', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  try {
+    const result = await pool.query(
+      `SELECT nc.*, fn.nome as fornecedor_nome 
+       FROM notas_credito nc 
+       JOIN fornecedores fn ON nc.fornecedor_id = fn.id 
+       ORDER BY nc.data DESC`
+    );
+    res.json(result.rows);
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.post('/api/notas-credito', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  const { numeroNota, fornecedorId, valor, data } = req.body;
+  
+  try {
+    const existe = await pool.query(
+      'SELECT id FROM notas_credito WHERE fornecedor_id = $1 AND LOWER(numero_nota) = LOWER($2)',
+      [fornecedorId, numeroNota]
+    );
+    
+    if (existe.rows.length > 0) {
+      return res.status(400).json({ 
+        erro: 'NOTA_DUPLICADA',
+        mensagem: `Já existe uma nota de crédito com o número "${numeroNota}" para este fornecedor.` 
+      });
+    }
+    
+    const result = await pool.query(
+      'INSERT INTO notas_credito (numero_nota, fornecedor_id, valor, data) VALUES ($1, $2, $3, $4) RETURNING *',
+      [numeroNota, fornecedorId, valor, data || new Date()]
+    );
+    
+    res.json({ sucesso: true, notaCredito: result.rows[0] });
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.delete('/api/notas-credito/:id', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  const { id } = req.params;
+  
+  try {
+    const nota = await pool.query('SELECT numero_nota, utilizada FROM notas_credito WHERE id = $1', [id]);
+    
+    if (nota.rows.length === 0) {
+      return res.status(404).json({ erro: 'Nota de crédito não encontrada' });
+    }
+    
+    if (nota.rows[0].utilizada) {
+      return res.status(400).json({ 
+        erro: 'NOTA_UTILIZADA',
+        mensagem: 'Não é possível apagar uma nota de crédito já utilizada.' 
+      });
+    }
+    
+    await pool.query('DELETE FROM notas_credito WHERE id = $1', [id]);
+    
+    res.json({ 
+      sucesso: true, 
+      mensagem: `Nota de crédito ${nota.rows[0].numero_nota} apagada com sucesso` 
+    });
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+// ==================== RELATÓRIOS ENDPOINTS ====================
+
+app.get('/api/relatorios/avenca-fornecedor', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  const { fornecedorId, mes, ano, estado } = req.query;
+  
+  if (!fornecedorId) {
+    return res.status(400).json({ erro: 'fornecedorId é obrigatório' });
+  }
+  
+  try {
+    // Obter dados do fornecedor
+    const fornecedorResult = await pool.query('SELECT * FROM fornecedores WHERE id = $1', [fornecedorId]);
+    const fornecedor = fornecedorResult.rows[0] || null;
+    
+    // Obter faturas
+    let query = `
+      SELECT f.*, fn.nome as fornecedor_nome 
+      FROM faturas f 
+      JOIN fornecedores fn ON f.fornecedor_id = fn.id
+      WHERE f.fornecedor_id = $1 
+      AND EXTRACT(MONTH FROM f.data_emissao) = $2 
+      AND EXTRACT(YEAR FROM f.data_emissao) = $3
+    `;
+    
+    if (estado === 'pagas') {
+      query += ` AND f.pago = TRUE`;
+    } else if (estado === 'pendentes') {
+      query += ` AND f.pago = FALSE`;
+    }
+    
+    query += ` ORDER BY f.data_emissao`;
+    
+    const faturasResult = await pool.query(query, [
+      fornecedorId,
+      parseInt(mes) + 1,
+      parseInt(ano),
+    ]);
+    
+    // Obter notas de crédito disponíveis do fornecedor
+    const notasResult = await pool.query(
+      `SELECT * FROM notas_credito 
+       WHERE fornecedor_id = $1 AND utilizada = FALSE`,
+      [fornecedorId]
+    );
+    
+    const faturas = faturasResult.rows;
+    const notasCredito = notasResult.rows;
+    
+    // Calcular totais
+    const totalFaturas = faturas.length;
+    const total = faturas.reduce((acc, f) => acc + parseFloat(f.valor), 0);
+    const totalPago = faturas.filter(f => f.pago).reduce((acc, f) => acc + parseFloat(f.valor), 0);
+    const totalNotasCredito = notasCredito.reduce((acc, nc) => acc + parseFloat(nc.valor), 0);
+    const totalPendente = total - totalPago;
+    const totalPendenteComAbate = Math.max(0, totalPendente - totalNotasCredito);
+    
+    res.json({
+      fornecedor,
+      faturas,
+      notasCredito,
+      resumo: {
+        totalFaturas,
+        total,
+        totalPago,
+        totalNotasCredito,
+        totalPendente,
+        totalPendenteComAbate,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+app.get('/api/relatorios/avenca-geral', async (req, res) => {
+  if (!dbConnected) return res.status(503).json({ erro: 'Base de dados não conectada' });
+  
+  const { mes, ano, estado } = req.query;
+  
+  try {
+    let query = `
+      SELECT f.*, fn.nome as fornecedor_nome 
+      FROM faturas f 
+      JOIN fornecedores fn ON f.fornecedor_id = fn.id
+      WHERE EXTRACT(MONTH FROM f.data_emissao) = $1 
+      AND EXTRACT(YEAR FROM f.data_emissao) = $2
+    `;
+    
+    if (estado === 'pagas') {
+      query += ` AND f.pago = TRUE`;
+    } else if (estado === 'pendentes') {
+      query += ` AND f.pago = FALSE`;
+    }
+    
+    query += ` ORDER BY fn.nome, f.data_emissao`;
+    
+    const result = await pool.query(query, [parseInt(mes) + 1, parseInt(ano)]);
+    
+    const total = result.rows.reduce((acc, f) => acc + parseFloat(f.valor), 0);
+    const totalPago = result.rows.filter(f => f.pago).reduce((acc, f) => acc + parseFloat(f.valor), 0);
+    const totalPendente = total - totalPago;
+    
+    // Agrupar por fornecedor
+    const porFornecedor = {};
+    result.rows.forEach(f => {
+      if (!porFornecedor[f.fornecedor_nome]) {
+        porFornecedor[f.fornecedor_nome] = {
+          faturas: [],
+          total: 0,
+        };
+      }
+      porFornecedor[f.fornecedor_nome].faturas.push(f);
+      porFornecedor[f.fornecedor_nome].total += parseFloat(f.valor);
+    });
+    
+    res.json({
+      faturas: result.rows,
+      porFornecedor,
+      resumo: {
+        totalFaturas: result.rows.length,
+        total,
+        totalPago,
+        totalPendente,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ erro: err.message });
+  }
+});
+
+// ==================== CONFIGURAÇÃO DB ====================
+
+app.get('/api/config/database', (req, res) => {
+  res.json({
+    host: dbConfig.host,
+    port: dbConfig.port,
+    database: dbConfig.database,
+    user: dbConfig.user,
+  });
+});
+
+app.post('/api/config/database', async (req, res) => {
+  const { host, port, database, user, password } = req.body;
+  
+  if (!host || !port || !database || !user || !password) {
+    return res.status(400).json({ erro: 'Todos os campos são obrigatórios' });
+  }
+  
+  const testPool = new Pool({
+    host, port, database, user, password,
+    connectionTimeoutMillis: 5000,
+  });
+  
+  try {
+    const client = await testPool.connect();
+    await client.query('SELECT NOW()');
+    client.release();
+    await testPool.end();
+    
+    dbConfig = { host, port: parseInt(port), database, user, password };
+    fs.writeFileSync(configPath, JSON.stringify(dbConfig, null, 2));
+    
+    if (pool) {
+      await pool.end();
+      pool = null;
+    }
+    
+    await testConnection();
+    
+    res.json({ sucesso: true, mensagem: 'Configuração guardada com sucesso' });
+  } catch (err) {
+    await testPool.end();
+    res.status(400).json({ erro: 'Erro ao conectar: ' + err.message });
+  }
+});
+
+// ==================== SERVE FRONTEND ====================
+
+app.get('*', (req, res) => {
+  res.sendFile(path.join(__dirname, '../dist/index.html'));
+});
+
+// ==================== START SERVER ====================
+
+async function startServer() {
+  await testConnection();
+  
+  const testCertPath = path.join(CERTIFICADOS_DIR, 'teste_cert.pem');
+  if (!fs.existsSync(testCertPath)) {
+    gerarCertificadoTeste();
+  }
+  
+  app.listen(PORT, () => {
+    console.log(`
+╔══════════════════════════════════════════════════════════════╗
+║                                                              ║
+║           🏪 MEU SUPER PRO - Servidor Iniciado               ║
+║                                                              ║
+╠══════════════════════════════════════════════════════════════╣
+║  📡 API: http://localhost:${PORT}                             ║
+║  🗄️  PostgreSQL: ${dbConnected ? '✅ Conectado' : '❌ Desconectado'}                    ║
+║  🔐 WebAuthn: Ativo                                          ║
+║  💾 Backup Auto: ${verificarBackupNecessario() ? '⚠️ Pendente' : '✅ OK'}              ║
+║                                                              ║
+╚══════════════════════════════════════════════════════════════╝
+    `);
+  });
+}
+
+startServer();

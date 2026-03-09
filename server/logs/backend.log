@@ -1,0 +1,19 @@
+
+> meu-super-pro@2.0.0 server
+> node server/index.js
+
+✅ Licença carregada: basico
+✅ Configuração do PostgreSQL carregada
+
+╔══════════════════════════════════════════════════════════════╗
+║                                                              ║
+║           🏪 MEU SUPER PRO - Servidor Iniciado               ║
+║                                                              ║
+╠══════════════════════════════════════════════════════════════╣
+║  📡 API: http://localhost:3001                             ║
+║  🗄️  PostgreSQL: ✅ Conectado                    ║
+║  🔐 WebAuthn: Ativo                                          ║
+║  💾 Backup Auto: ✅ OK              ║
+║                                                              ║
+╚══════════════════════════════════════════════════════════════╝
+    

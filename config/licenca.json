@@ -1,0 +1,15 @@
+{
+  "codigo": "MSP-Z4YN6-DJN54-ZQ33M",
+  "tipo": "intermedio",
+  "nome": "Intermédio",
+  "dataAtivacao": "2026-03-09T10:55:03.402Z",
+  "dataExpiracao": "2026-09-05T10:55:03.402Z",
+  "ativa": true,
+  "diasValidade": 180,
+  "modulos": [
+    "faturas",
+    "pagamentos",
+    "notas-credito",
+    "fornecedores"
+  ]
+}
